@@ -17,7 +17,8 @@ PayzCore is a **non-custodial** monitoring service. It watches blockchain addres
 
 ## Requirements
 
-- OpenCart 3.0.0 or later
+- OpenCart 3.0.x (OpenCart 4.x uses a different extension structure and is **not supported**)
+- `USD` listed under **System > Localisation > Currencies** with a current exchange rate (the order total is converted from the store's base currency to USD)
 - PHP 7.4 or later
 - cURL extension enabled
 - A PayzCore account ([payzcore.com](https://payzcore.com))
@@ -26,9 +27,9 @@ PayzCore is a **non-custodial** monitoring service. It watches blockchain addres
 
 ### Method 1: Extension Installer (Recommended)
 
-1. Download the latest release `.zip` file
+1. Download `payzcore-opencart.ocmod.zip` (OpenCart 3 only accepts file names ending in `.ocmod.zip`)
 2. Go to **Admin > Extensions > Installer**
-3. Upload the `.zip` file
+3. Upload the `.ocmod.zip` file
 4. Go to **Admin > Extensions > Extensions > Payments**
 5. Find **PayzCore - Stablecoin Monitoring** and click **Install**
 6. Click **Edit** to configure

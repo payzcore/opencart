@@ -2,7 +2,7 @@
 <modification>
     <name>PayzCore - Stablecoin Monitoring for OpenCart</name>
     <code>payzcore</code>
-    <version>1.0.1</version>
+    <version>1.0.2</version>
     <author>PayzCore</author>
     <link>https://payzcore.com</link>
     <description>Accept stablecoin payments (USDT, USDC) on multiple networks (TRC20, BEP20, ERC20, Polygon, Arbitrum) via PayzCore blockchain transaction monitoring. Non-custodial - watches blockchain addresses and sends webhook notifications when transactions are detected.</description>
@@ -18,8 +18,8 @@
         - admin/language/en-gb/extension/payment/payzcore.php
         - catalog/controller/extension/payment/payzcore.php
         - catalog/model/extension/payment/payzcore.php
-        - catalog/view/template/extension/payment/payzcore.twig
-        - catalog/view/template/extension/payment/payzcore_confirm.twig
+        - catalog/view/theme/default/template/extension/payment/payzcore.twig
+        - catalog/view/theme/default/template/extension/payment/payzcore_confirm.twig
         - catalog/language/en-gb/extension/payment/payzcore.php
         - system/library/payzcore.php
     -->

@@ -6,7 +6,7 @@
  * for the PayzCore extension on the storefront.
  *
  * @package    PayzCore OpenCart Extension
- * @version    1.0.1
+ * @version    1.0.2
  */
 class ModelExtensionPaymentPayzcore extends Model {
     /**
@@ -28,12 +28,9 @@ class ModelExtensionPaymentPayzcore extends Model {
             return;
         }
 
-        // If store currency is not USD, verify that USD rate is configured
-        if ($this->config->get('config_currency') !== 'USD') {
-            $usd_value = $this->currency->convert(1, $this->config->get('config_currency'), 'USD');
-            if ($usd_value <= 0) {
-                return;
-            }
+        // Hide the method when the store has no USD exchange rate
+        if ($this->getUsdAmount($total) === null) {
+            return;
         }
 
         // Geo zone check
@@ -82,6 +79,25 @@ class ModelExtensionPaymentPayzcore extends Model {
             'terms'      => '',
             'sort_order' => (int)$this->config->get('payment_payzcore_sort_order'),
         );
+    }
+
+    /**
+     * Convert an order total from the store's base currency to USD.
+     *
+     * OpenCart keeps every price in the base currency and multiplies it with
+     * the currency's value (Cart\Currency::format()). The same rule is used
+     * here, so the result equals the total shown in USD. Currency::convert()
+     * is not used: it silently assumes rate 1 for a missing currency.
+     *
+     * @param float|string $total Total in the store's base currency.
+     *
+     * @return float|null USD amount with 2 decimals, or null without a usable USD rate.
+     */
+    public function getUsdAmount($total) {
+        $rate = (float)$this->currency->getValue('USD');
+        $amount = round((float)$total * $rate, 2);
+
+        return $rate > 0 && $amount > 0 ? $amount : null;
     }
 
     /**
@@ -227,15 +243,35 @@ class ModelExtensionPaymentPayzcore extends Model {
     }
 
     /**
-     * Update payment status and optionally the transaction hash.
+     * Whether any payment of this order was applied as paid by a webhook.
      *
-     * @param int    $order_id OpenCart order ID.
-     * @param string $status   New status value.
-     * @param string $tx_hash  Transaction hash (optional).
+     * @param int $order_id OpenCart order ID.
+     *
+     * @return bool
+     */
+    public function hasPaidPayment($order_id) {
+        $query = $this->db->query(
+            "SELECT `id` FROM `" . DB_PREFIX . "payzcore_payments`
+             WHERE `order_id` = '" . (int)$order_id . "'
+             AND `status` = 'paid'
+             LIMIT 1"
+        );
+
+        return (bool)$query->num_rows;
+    }
+
+    /**
+     * Update the status of one payment and optionally its transaction hash.
+     *
+     * A paid payment is final and is never changed.
+     *
+     * @param string $payment_id PayzCore payment UUID.
+     * @param string $status     New status value.
+     * @param string $tx_hash    Transaction hash (optional).
      *
      * @return void
      */
-    public function updatePaymentStatus($order_id, $status, $tx_hash = '') {
+    public function updatePaymentStatus($payment_id, $status, $tx_hash = '') {
         $sql = "UPDATE `" . DB_PREFIX . "payzcore_payments` SET
                 `status` = '" . $this->db->escape($status) . "'";
 
@@ -243,8 +279,69 @@ class ModelExtensionPaymentPayzcore extends Model {
             $sql .= ", `tx_hash` = '" . $this->db->escape($tx_hash) . "'";
         }
 
-        $sql .= " WHERE `order_id` = '" . (int)$order_id . "'";
+        $sql .= " WHERE `payment_id` = '" . $this->db->escape($payment_id) . "' AND `status` <> 'paid'";
 
         $this->db->query($sql);
+    }
+
+    /**
+     * Record a payment as paid. A payment that is not stored locally yet (its
+     * insert failed at checkout) is added, so a repeated webhook is recognised.
+     *
+     * @param int         $order_id   OpenCart order ID.
+     * @param string      $payment_id PayzCore payment UUID.
+     * @param array|false $record     Local record of this payment, if any.
+     * @param array       $payload    Verified webhook payload.
+     *
+     * @return void
+     */
+    public function markPaid($order_id, $payment_id, $record, $payload) {
+        if (!$record) {
+            $this->addPayment($order_id, array(
+                'payment_id' => $payment_id,
+                'address'    => isset($payload['address']) ? $payload['address'] : '',
+                'amount'     => isset($payload['expected_amount']) ? $payload['expected_amount'] : 0,
+                'network'    => isset($payload['network']) ? $payload['network'] : '',
+                'token'      => isset($payload['token']) ? $payload['token'] : 'USDT',
+                'status'     => 'pending',
+            ));
+        }
+
+        $this->updatePaymentStatus($payment_id, 'paid', isset($payload['tx_hash']) ? $payload['tx_hash'] : '');
+    }
+
+    /**
+     * Take the per-order webhook lock (MySQL advisory lock, released on disconnect).
+     *
+     * @param int $order_id OpenCart order ID.
+     *
+     * @return bool True if the lock was taken.
+     */
+    public function lockOrder($order_id) {
+        $query = $this->db->query("SELECT GET_LOCK('" . $this->lockName($order_id) . "', 10) AS `locked`");
+
+        return !empty($query->row['locked']);
+    }
+
+    /**
+     * Release the per-order webhook lock.
+     *
+     * @param int $order_id OpenCart order ID.
+     *
+     * @return void
+     */
+    public function unlockOrder($order_id) {
+        $this->db->query("SELECT RELEASE_LOCK('" . $this->lockName($order_id) . "')");
+    }
+
+    /**
+     * Lock names are shared by the whole MySQL server, so include the database.
+     *
+     * @param int $order_id OpenCart order ID.
+     *
+     * @return string Hex-only name, safe inside SQL.
+     */
+    private function lockName($order_id) {
+        return 'payzcore_' . md5(DB_DATABASE . DB_PREFIX . (int)$order_id);
     }
 }

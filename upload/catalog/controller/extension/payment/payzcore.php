@@ -9,7 +9,7 @@
  * It does not hold, transmit, or custody any funds.
  *
  * @package    PayzCore OpenCart Extension
- * @version    1.0.1
+ * @version    1.0.2
  */
 class ControllerExtensionPaymentPayzcore extends Controller {
     /**
@@ -98,9 +98,15 @@ class ControllerExtensionPaymentPayzcore extends Controller {
         $order_id = (int)$this->session->data['order_id'];
         $order_info = $this->model_checkout_order->getOrder($order_id);
 
-        if (!$order_info) {
+        if (!$order_info || $order_info['payment_code'] !== 'payzcore') {
             $this->session->data['error'] = $this->language->get('error_order_not_found');
             $this->response->redirect($this->url->link('checkout/checkout', '', true));
+            return;
+        }
+
+        // Already paid: never create a second payment or move the order back to pending
+        if ($this->model_extension_payment_payzcore->hasPaidPayment($order_id)) {
+            $this->response->redirect($this->url->link('checkout/success', '', true));
             return;
         }
 
@@ -139,30 +145,19 @@ class ControllerExtensionPaymentPayzcore extends Controller {
             if ($network === 'TRC20') { $token = 'USDT'; }
 
             $expires_in = (int)$this->config->get('payment_payzcore_expires_in') ?: 3600;
+            $expires_in = max(300, min(86400, $expires_in)); // Range accepted by the API
 
-            // Use store currency total converted to USD
-            // OpenCart stores total in the store's default currency
-            $amount = (float)$order_info['total'];
+            // order.total is in the store's base currency. currency_code is only the
+            // currency the customer browsed in, so it must not be used here.
+            $amount = $this->model_extension_payment_payzcore->getUsdAmount($order_info['total']);
 
-            // If store currency is not USD, convert using OpenCart's currency rates
-            if ($order_info['currency_code'] !== 'USD') {
-                $amount = $this->currency->convert(
-                    $order_info['total'],
-                    $order_info['currency_code'],
-                    'USD'
-                );
-
-                // Safety check: if conversion failed or returned invalid amount
-                if ($amount <= 0) {
-                    $this->log->write('PayzCore: USD currency rate not configured. Cannot convert from ' . $order_info['currency_code']);
-                    return $this->sendJsonResponse(400, array(
-                        'error' => 'USD exchange rate is not configured. Please contact the store administrator.'
-                    ));
-                }
+            if ($amount === null) {
+                $this->log->write('PayzCore: no USD exchange rate. Add USD under System > Localisation > Currencies.');
+                throw new \Exception('USD exchange rate is not configured');
             }
 
-            // Build external reference from customer email
-            $external_ref = $order_info['email'];
+            // Build external reference from customer email (API character set)
+            $external_ref = substr(preg_replace('/[^\w\-.:@=+\/]/', '_', $order_info['email']), 0, 255);
 
             // Build external order ID. PayzCore returns the existing payment (any
             // status, expired included) for a repeated external_order_id, so a new
@@ -174,7 +169,7 @@ class ControllerExtensionPaymentPayzcore extends Controller {
             }
 
             $params = array(
-                'amount'            => round($amount, 2),
+                'amount'            => $amount,
                 'network'           => $network,
                 'token'             => $token,
                 'external_ref'      => $external_ref,
@@ -182,7 +177,7 @@ class ControllerExtensionPaymentPayzcore extends Controller {
                 'expires_in'        => $expires_in,
                 'metadata'          => array(
                     'source'     => 'opencart',
-                    'version'    => '1.0.1',
+                    'version'    => '1.0.2',
                     'store'      => $this->config->get('config_name'),
                     'order_id'   => $order_id,
                     'customer'   => $order_info['firstname'] . ' ' . $order_info['lastname'],
@@ -349,19 +344,64 @@ class ControllerExtensionPaymentPayzcore extends Controller {
             return;
         }
 
-        // Process event
+        // One webhook at a time per order (retries and different attempts can overlap)
+        if (!$this->model_extension_payment_payzcore->lockOrder($order_id)) {
+            $this->sendJsonResponse(503, array('error' => 'Order is busy, retry later'));
+            return;
+        }
+
+        try {
+            $this->processEvent($payload, $order_id);
+        } finally {
+            $this->model_extension_payment_payzcore->unlockOrder($order_id);
+        }
+
+        $this->sendJsonResponse(200, array('success' => true));
+    }
+
+    /**
+     * Apply a verified webhook event to its order.
+     *
+     * @param array $payload  Verified webhook payload.
+     * @param int   $order_id OpenCart order ID.
+     *
+     * @return void
+     */
+    private function processEvent($payload, $order_id) {
+        // Read both records inside the lock
+        $model = $this->model_extension_payment_payzcore;
+        $order_info = $this->model_checkout_order->getOrder($order_id);
+        $payment_id = isset($payload['payment_id']) ? (string)$payload['payment_id'] : '';
+        $record = $model->getPaymentByPaymentId($payment_id);
+        $latest = $model->getPaymentByOrderId($order_id);
+
         $event = $payload['event'];
         $tx_hash = isset($payload['tx_hash']) ? $payload['tx_hash'] : '';
         $paid_amount = isset($payload['paid_amount']) ? $payload['paid_amount'] : '';
-        $status = isset($payload['status']) ? $payload['status'] : '';
+        $expected_amount = isset($payload['expected_amount']) ? $payload['expected_amount'] : '';
 
         // Determine token name from payload or local record
         $token_name = 'USDT';
         if (isset($payload['token'])) {
             $token_name = $payload['token'];
-        } elseif (isset($payment_record['token']) && !empty($payment_record['token'])) {
-            $token_name = $payment_record['token'];
+        } elseif ($record && !empty($record['token'])) {
+            $token_name = $record['token'];
         }
+
+        // This payment is already applied: a repeated or late event changes nothing
+        if ($record && $record['status'] === 'paid') {
+            $this->debugLog('Webhook: payment ' . $payment_id . ' already applied, ignoring ' . $event);
+            return;
+        }
+
+        $order_paid = $model->hasPaidPayment($order_id);
+
+        // Expired/cancelled may only change an order that still waits for this payment:
+        // unpaid, on its newest payment, and not moved to another status by the store.
+        $pending_status_id = (int)$this->config->get('payment_payzcore_order_status_id') ?: 1;
+        $may_update_order = !$order_paid
+            && $latest && $latest['payment_id'] === $payment_id
+            && (int)$order_info['order_status_id'] === $pending_status_id;
 
         switch ($event) {
             case 'payment.completed':
@@ -377,60 +417,68 @@ class ControllerExtensionPaymentPayzcore extends Controller {
                     $comment .= ' | TX: ' . $tx_hash;
                 }
                 if ($event === 'payment.overpaid') {
-                    $comment .= ' (Overpaid - expected: ' . (isset($payload['expected_amount']) ? $payload['expected_amount'] : '') . ')';
+                    $comment .= ' (Overpaid - expected: ' . $expected_amount . ')';
                 }
 
-                $this->model_checkout_order->addOrderHistory($order_id, $completed_status_id, $comment, true);
-                $this->model_extension_payment_payzcore->updatePaymentStatus($order_id, 'paid', $tx_hash);
+                if ($order_paid) {
+                    // Second paid attempt: tell the merchant, keep the order status
+                    $comment = 'Additional payment received for an order that is already paid. ' . $comment;
+                    $this->model_checkout_order->addOrderHistory($order_id, $order_info['order_status_id'], $comment, false);
+                } else {
+                    $this->model_checkout_order->addOrderHistory($order_id, $completed_status_id, $comment, true);
+                }
 
-                $this->debugLog('Order #' . $order_id . ' marked as completed. TX: ' . $tx_hash);
+                $model->markPaid($order_id, $payment_id, $record, $payload);
+                $this->debugLog('Order #' . $order_id . ' payment applied. TX: ' . $tx_hash);
                 break;
 
             case 'payment.expired':
-                $expired_status_id = (int)$this->config->get('payment_payzcore_expired_status_id');
-                if (!$expired_status_id) {
-                    $expired_status_id = 14; // Default: Expired
+                $model->updatePaymentStatus($payment_id, 'expired');
+
+                if ($may_update_order) {
+                    $expired_status_id = (int)$this->config->get('payment_payzcore_expired_status_id');
+                    if (!$expired_status_id) {
+                        $expired_status_id = 14; // Default: Expired
+                    }
+
+                    $comment = 'Payment monitoring expired before the full amount was received.';
+                    $this->model_checkout_order->addOrderHistory($order_id, $expired_status_id, $comment, false);
+                    $this->debugLog('Order #' . $order_id . ' marked as expired');
                 }
-
-                $comment = 'Payment monitoring expired without receiving funds.';
-                $this->model_checkout_order->addOrderHistory($order_id, $expired_status_id, $comment, false);
-                $this->model_extension_payment_payzcore->updatePaymentStatus($order_id, 'expired');
-
-                $this->debugLog('Order #' . $order_id . ' marked as expired');
                 break;
 
             case 'payment.partial':
+                $model->updatePaymentStatus($payment_id, 'partial', $tx_hash);
+
                 $comment = 'Partial transaction detected.';
                 $comment .= ' Received: ' . $paid_amount . ' ' . $token_name;
-                $comment .= ' (Expected: ' . (isset($payload['expected_amount']) ? $payload['expected_amount'] : '') . ')';
+                $comment .= ' (Expected: ' . $expected_amount . ')';
                 if ($tx_hash) {
                     $comment .= ' | TX: ' . $tx_hash;
                 }
 
                 // Keep current status, just add comment
                 $this->model_checkout_order->addOrderHistory($order_id, $order_info['order_status_id'], $comment, false);
-                $this->model_extension_payment_payzcore->updatePaymentStatus($order_id, 'partial', $tx_hash);
-
                 $this->debugLog('Order #' . $order_id . ' partial payment received: ' . $paid_amount . ' ' . $token_name);
                 break;
 
             case 'payment.cancelled':
-                // Uses expired status or OpenCart default "Canceled" (7)
-                $cancelled_status_id = (int)$this->config->get('payment_payzcore_expired_status_id') ?: 7;
+                $model->updatePaymentStatus($payment_id, 'cancelled');
 
-                $comment = 'Payment was cancelled by the merchant.';
-                $this->model_checkout_order->addOrderHistory($order_id, $cancelled_status_id, $comment, false);
-                $this->model_extension_payment_payzcore->updatePaymentStatus($order_id, 'cancelled');
+                if ($may_update_order) {
+                    // Uses expired status or OpenCart default "Canceled" (7)
+                    $cancelled_status_id = (int)$this->config->get('payment_payzcore_expired_status_id') ?: 7;
 
-                $this->debugLog('Order #' . $order_id . ' marked as cancelled');
+                    $comment = 'Payment was cancelled by the merchant.';
+                    $this->model_checkout_order->addOrderHistory($order_id, $cancelled_status_id, $comment, false);
+                    $this->debugLog('Order #' . $order_id . ' marked as cancelled');
+                }
                 break;
 
             default:
                 $this->debugLog('Webhook: unhandled event type: ' . $event);
                 break;
         }
-
-        $this->sendJsonResponse(200, array('success' => true));
     }
 
     /**
@@ -476,10 +524,11 @@ class ControllerExtensionPaymentPayzcore extends Controller {
             if (isset($response['payment']['status'])) {
                 $api_status = $response['payment']['status'];
 
-                // Update local record if status changed
-                if ($api_status !== $payment['status']) {
+                // Update local record if status changed. "paid" is written only by the
+                // signed webhook, which also completes the order.
+                if ($api_status !== $payment['status'] && !in_array($api_status, array('paid', 'overpaid'), true)) {
                     $tx_hash = isset($response['payment']['tx_hash']) ? $response['payment']['tx_hash'] : '';
-                    $this->model_extension_payment_payzcore->updatePaymentStatus($order_id, $api_status, $tx_hash);
+                    $this->model_extension_payment_payzcore->updatePaymentStatus($payment['payment_id'], $api_status, $tx_hash);
                 }
             }
         } catch (\Exception $e) {
@@ -615,7 +664,7 @@ class ControllerExtensionPaymentPayzcore extends Controller {
         // Payment data
         $data['payment_id'] = $payment['payment_id'];
         $data['address'] = $payment['address'];
-        $data['amount'] = $payment['amount'];
+        $data['amount'] = $this->formatTokenAmount($payment['amount']);
         $data['network'] = $payment['network'];
         $data['token'] = isset($payment['token']) && !empty($payment['token']) ? $payment['token'] : 'USDT';
         $data['qr_code'] = $payment['qr_code'];
@@ -627,11 +676,7 @@ class ControllerExtensionPaymentPayzcore extends Controller {
         $data['requires_txid'] = isset($payment['requires_txid']) ? (int)$payment['requires_txid'] : 0;
 
         if ($data['requires_txid']) {
-            $data['confirmtx_url'] = $this->url->link(
-                'extension/payment/payzcore/confirmtx',
-                '',
-                true
-            );
+            $data['confirmtx_url'] = $this->scriptUrl('extension/payment/payzcore/confirmtx');
         } else {
             $data['confirmtx_url'] = '';
         }
@@ -653,14 +698,10 @@ class ControllerExtensionPaymentPayzcore extends Controller {
         }
 
         // Status check URL
-        $data['status_url'] = $this->url->link(
-            'extension/payment/payzcore/status',
-            'order_id=' . $payment['order_id'],
-            true
-        );
+        $data['status_url'] = $this->scriptUrl('extension/payment/payzcore/status', 'order_id=' . (int)$payment['order_id']);
 
         // Success redirect URL
-        $data['success_url'] = $this->url->link('checkout/success', '', true);
+        $data['success_url'] = $this->scriptUrl('checkout/success');
 
         // Store name
         $data['store_name'] = $this->config->get('config_name');
@@ -677,6 +718,32 @@ class ControllerExtensionPaymentPayzcore extends Controller {
         $data['header'] = $this->load->controller('common/header');
 
         $this->response->setOutput($this->load->view('extension/payment/payzcore_confirm', $data));
+    }
+
+    /**
+     * Build a URL for use in JavaScript. Url::link() returns "&amp;" between
+     * parameters, which is only right inside HTML attributes.
+     *
+     * @param string $route Route.
+     * @param string $args  Query string.
+     *
+     * @return string
+     */
+    private function scriptUrl($route, $args = '') {
+        return str_replace('&amp;', '&', $this->url->link($route, $args, true));
+    }
+
+    /**
+     * Format a stored DECIMAL(20,8) amount for display ("50.00300000" -> "50.003").
+     *
+     * @param string $amount Amount.
+     *
+     * @return string Amount with 2 to 6 decimals.
+     */
+    private function formatTokenAmount($amount) {
+        $parts = explode('.', number_format((float)$amount, 6, '.', ''));
+
+        return $parts[0] . '.' . str_pad(rtrim($parts[1], '0'), 2, '0');
     }
 
     /**

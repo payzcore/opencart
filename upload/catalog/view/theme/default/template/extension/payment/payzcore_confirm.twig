@@ -451,7 +451,7 @@
       {# Notice from API (static wallet instructions) #}
       {% if notice %}
       <div class="pzc-notice-box">
-        {{ notice }}
+        {{ notice|e }}
       </div>
       {% endif %}
 
@@ -459,10 +459,10 @@
       <div class="pzc-amount-box">
         <div class="pzc-amount-label">{{ text_send_exactly }}</div>
         <div class="pzc-amount-value">
-          <span id="pzc-amount">{{ amount }}</span><span class="pzc-amount-unit">{{ token_label }}</span>
+          <span id="pzc-amount">{{ amount|e }}</span><span class="pzc-amount-unit">{{ token_label|e }}</span>
         </div>
         <div class="pzc-amount-copy-row">
-          <span class="pzc-network-badge">{{ network_label }}</span>
+          <span class="pzc-network-badge">{{ network_label|e }}</span>
           <button type="button" class="pzc-amount-copy-btn" id="pzc-amount-copy-btn" onclick="pzcCopyAmount()">{{ text_copy_amount }}</button>
         </div>
       </div>
@@ -471,7 +471,7 @@
       <div class="pzc-address-box">
         <div class="pzc-address-label">{{ text_to_address }}</div>
         <div class="pzc-address-row">
-          <div class="pzc-address-text" id="pzc-address">{{ address }}</div>
+          <div class="pzc-address-text" id="pzc-address">{{ address|e }}</div>
           <button type="button" class="pzc-copy-btn" id="pzc-copy-btn" onclick="pzcCopyAddress()">{{ text_copy }}</button>
         </div>
       </div>

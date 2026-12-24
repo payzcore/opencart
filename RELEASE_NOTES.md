@@ -1,9 +1,16 @@
-# PayzCore OpenCart extension v1.0.1
+# PayzCore OpenCart extension v1.0.2
+
+For OpenCart 3.0.x. OpenCart 4.x is not supported.
 
 ## Fixed
-- **Pay again after expiry:** when an order's payment expired or was cancelled and the customer returned to checkout with the same order, the extension created the new payment with the same `external_order_id` (`oc-{order_id}`). PayzCore returns the existing payment for a repeated order id, so the customer got the expired payment back. A new attempt now uses `oc-{order_id}-r{8 hex}`.
-- Webhook callback looks up the payment by `payment_id` first (exact match when an order has several attempts), then by `external_order_id`.
+- **Payment page was not shown:** the payment page template was in a folder that the OpenCart 3 storefront does not read, so customers were sent back to checkout after confirming the order. It is now in `catalog/view/theme/default/template/`.
+- **Extension Installer:** the old folder is also outside the paths that the OpenCart 3 installer allows, so installing the ZIP from the admin panel failed. The release file is now named `payzcore-opencart.ocmod.zip`, as the installer requires.
+- **Wrong amount with several currencies:** the order total was converted from the currency the customer browsed in instead of the store's base currency. It is now always base currency to USD. The payment method is hidden when the store has no USD exchange rate.
+- **Status on the payment page:** the status address contained `&amp;`, so the page never noticed a completed payment.
+- **Late or repeated webhooks:** an expired or cancelled event of an earlier attempt can no longer change an order that is paid, has a newer payment, or was moved to another status by the store. A repeated webhook no longer sends a second customer email. A second paid attempt is added as an order comment.
+- Opening the confirm page again after payment no longer sets the order back to pending.
 
-Marketplace: upload `payzcore-opencart.zip` (built by `packages/build-zips.sh`) to extension_id=48214.
+## Updating
+Upload the new files, then delete the old folder `catalog/view/template/` if it only contains `extension/payment/payzcore*.twig`. No settings change.
 
 Docs: https://docs.payzcore.com/integrations/opencart
